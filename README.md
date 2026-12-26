@@ -185,15 +185,23 @@ npm test
 ```
 
 ```bash
-npm run db:test:up && npm run test:e2e
+npm run db:test:up && npm run db:test:init && npm run test:e2e
 ```
 
 - `npm test` — 4 unit tests (environment validation). No database needed.
 - `npm run test:e2e` — **54 HTTP tests** that boot the real application — guards,
   validation pipe and error filter included — against a real PostgreSQL. They truncate
   the tables between tests, so point `DATABASE_URL` at a throwaway database.
-  `npm run db:test:up` starts one on port 5433 (`tmpfs`, wiped on restart); copy
-  `.env.test.example` to `.env.test` to use it.
+  `npm run db:test:up` starts one on port 5433 (`tmpfs`, wiped on restart), copy
+  `.env.test.example` to `.env.test`, and `npm run db:test:init` applies the schema
+  to it.
+
+**Two safeguards worth knowing about.** `test/setup-env.ts` loads `.env.test` before
+anything imports Prisma, and `resetDatabase()` refuses to truncate a database whose
+name does not contain `test`. Both exist because of a real bug: `@prisma/client`
+loads `.env` on import, `@nestjs/config` will not overwrite a variable that is
+already set, so `.env.test` was silently ignored and the suite truncated the
+*development* database. The override fixes the cause; the guard is the seatbelt.
 
 The five cases the brief asks for, and where they live:
 
@@ -219,6 +227,7 @@ error code is in it — a broken decorator otherwise only shows when someone ope
 | `npm run lint` / `npm run format` | ESLint (fix) / Prettier |
 | `npm run db:up` / `npm run db:down` | Start / stop PostgreSQL |
 | `npm run db:test:up` | Throwaway test database on :5433 |
+| `npm run db:test:init` | Apply migrations to the test database |
 | `npm run db:init` | `migrate deploy` + `db seed` |
 | `npm run db:seed` | Re-seed (idempotent — fixed ids, upserts) |
 | `npm run db:reset` | Drop the volume and start clean |
@@ -290,21 +299,27 @@ prisma/
 
 ## Verification
 
-Docker is not available on the development machine used here, so the database work was
-verified against PostgreSQL compiled to WASM ([PGlite](https://pglite.dev)) driven over
-the Postgres wire protocol — real PostgreSQL semantics, partial unique indexes included.
-Confirmed directly in SQL: the migration applies cleanly; the conditional UPDATE lets
-exactly one of two accepts win; a provider's second active request is rejected by
-`one_active_request_per_provider`; completing frees the provider; the CHECK constraint
-rejects a contradictory status. The 54 e2e tests were run the same way, the whole
-endpoint matrix was exercised by hand with `curl`, and `/docs` and `/docs-json` were
-loaded and the generated spec read back.
+Everything has been run against **PostgreSQL 16.16** in Docker: migrations applied, 4
+unit tests, 54 e2e tests, the full endpoint matrix by hand with `curl`, and
+`/docs-json` read back to check the generated spec.
 
-One honest caveat: that stand-in serves a **single connection**, so the Prisma pool
-serializes the ten accepts in the race test. The test asserts the right invariant and
-passes, but true parallelism has not been exercised — run it against
-`npm run db:test:up` on a machine with Docker to see the race itself. The guarantee
-does not depend on the test: it is the conditional UPDATE and the unique index.
+The race was then exercised for real against the running API — ten providers, one
+pending request, ten concurrent `POST /requests/:id/accept` calls:
+
+```
+  200  racer5@example.com    21ms  ACCEPTED
+  409  racer1@example.com    23ms  Request was accepted by another provider first
+  409  racer8@example.com    22ms  Request is no longer pending and cannot be accepted
+  … seven more 409s …
+
+status counts: { '200': 1, '409': 9 }
+wall time for all ten: 25ms (sum of individual times: 214ms)  -> genuinely concurrent
+```
+
+The database agreed: one `ACCEPTED` row, assigned to `racer5`, with an `accepted_at`
+timestamp. Note the two different 409 messages — seven losers were rejected by the
+conditional UPDATE reporting zero rows (`rowCount = 0`), two by the pre-read that had
+already seen `ACCEPTED`. Both layers fired under real contention.
 
 ## AI tool disclosure
 

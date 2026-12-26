@@ -11,6 +11,7 @@
     "^.+\\.(t|j)s$": "ts-jest"
   },
   "setupFiles": [
+    "<rootDir>/setup-env.ts",
     "reflect-metadata"
   ],
   "maxWorkers": 1,

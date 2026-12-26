@@ -43,8 +43,32 @@ export async function createTestApp(
   return { app, prisma: app.get(PrismaService) };
 }
 
+/**
+ * Refuses to touch anything but a test database.
+ *
+ * This is not paranoia: `@prisma/client` loads `.env` on import, which once
+ * made the suite run against the development database and truncate it. The
+ * env override in `test/setup-env.ts` fixes the cause; this is the seatbelt.
+ */
+function assertTestDatabase(): string {
+  const url = process.env.DATABASE_URL ?? '';
+  const database = url.split('/').pop()?.split('?')[0] ?? '';
+
+  if (!/test/i.test(database)) {
+    throw new Error(
+      `Refusing to truncate "${database}": the e2e suite only runs against a ` +
+        'database whose name contains "test". Copy .env.test.example to ' +
+        '.env.test (or set DATABASE_URL) and run `npm run db:test:init`.',
+    );
+  }
+
+  return database;
+}
+
 /** Empties every table. Order respects the foreign keys. */
 export async function resetDatabase(prisma: PrismaService): Promise<void> {
+  assertTestDatabase();
+
   await prisma.serviceRequest.deleteMany();
   await prisma.provider.deleteMany();
   await prisma.user.deleteMany();
