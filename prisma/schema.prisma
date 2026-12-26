@@ -1,0 +1,73 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  CUSTOMER
+  PROVIDER
+}
+
+enum RequestStatus {
+  PENDING
+  ACCEPTED
+  COMPLETED
+  CANCELLED
+}
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  email        String   @unique
+  passwordHash String   @map("password_hash")
+  role         Role
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  provider         Provider?
+  createdRequests  ServiceRequest[] @relation("CustomerRequests")
+  assignedRequests ServiceRequest[] @relation("ProviderRequests")
+
+  @@map("users")
+}
+
+/// One row per user with role PROVIDER. Availability lives here rather than on
+/// `users` so a customer row can never carry a provider-only flag.
+model Provider {
+  userId      String   @id @map("user_id") @db.Uuid
+  isAvailable Boolean  @default(false) @map("is_available")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("providers")
+}
+
+model ServiceRequest {
+  id         String        @id @default(uuid()) @db.Uuid
+  customerId String        @map("customer_id") @db.Uuid
+  providerId String?       @map("provider_id") @db.Uuid
+  status     RequestStatus @default(PENDING)
+
+  pickupLat      Decimal @map("pickup_lat") @db.Decimal(9, 6)
+  pickupLng      Decimal @map("pickup_lng") @db.Decimal(9, 6)
+  destinationLat Decimal @map("destination_lat") @db.Decimal(9, 6)
+  destinationLng Decimal @map("destination_lng") @db.Decimal(9, 6)
+
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+  acceptedAt  DateTime? @map("accepted_at")
+  completedAt DateTime? @map("completed_at")
+  cancelledAt DateTime? @map("cancelled_at")
+
+  customer User  @relation("CustomerRequests", fields: [customerId], references: [id])
+  provider User? @relation("ProviderRequests", fields: [providerId], references: [id])
+
+  @@index([status])
+  @@index([customerId, status])
+  @@index([providerId])
+  @@map("service_requests")
+}
