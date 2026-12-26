@@ -5,7 +5,8 @@ providers accept and complete them. **NestJS 11 · TypeScript · PostgreSQL · P
 
 > Status: the full flow in the brief is implemented — login, roles, availability,
 > request creation, listing, accept, complete and cancel — with 58 automated tests
-> and OpenAPI docs. The remaining optional extras (Redis, WebSockets, geolocation)
+> OpenAPI docs and structured logging. The remaining optional extras (Redis,
+> WebSockets, geolocation)
 > are not built.
 
 ## Requirements
@@ -115,7 +116,8 @@ One envelope for every failure, including Nest's own 404s and validation errors:
 ```
 
 Validation failures add `"details": ["pickup.lat must not be greater than 90", …]`.
-Unexpected errors are logged in full and answered with a bare `500` — no stack trace,
+Unexpected errors are logged in full — stack, Prisma code and request id — and
+answered with a bare `500` — no stack trace,
 no SQL, no Prisma internals.
 
 ### Try it
@@ -244,7 +246,7 @@ src/
     filters/         AllExceptionsFilter — the one error shape
     guards/          JwtAuthGuard, RolesGuard
     types/           AuthenticatedUser, JwtPayload
-  config/            environment schema, validated at boot
+  config/            environment schema (validated at boot) and logger setup
   health/            liveness + readiness
   prisma/            PrismaService (global module)
   providers/         availability
@@ -255,6 +257,34 @@ prisma/
   migrations/        init migration + the integrity guards
   seed.ts            test accounts and pending requests
 ```
+
+## Logging
+
+[pino](https://getpino.io) via `nestjs-pino`, configured in
+[`src/config/logger.config.ts`](src/config/logger.config.ts). One JSON object per line
+in production; `pino-pretty` locally.
+
+**Every request gets an id.** It is returned as the `x-request-id` response header, and
+an inbound `x-request-id` is honoured, so a trace survives a gateway or another service
+upstream. The id appears on the request log *and* on anything the exception filter
+writes, which is the point: one 500 the user reports becomes one `grep`.
+
+```
+ERROR: Unhandled Prisma error {"req":{"id":"trace-of-a-500","method":"GET","url":"/requests"},"prismaCode":"P1017"}
+    err: { "type": "PrismaClientKnownRequestError", "stack": … }
+ERROR: request errored    {"req":{"id":"trace-of-a-500",…},"res":{"statusCode":500},"responseTime":11}
+```
+
+The client, meanwhile, saw only `{"statusCode":500,"error":"Internal Server Error", …}`.
+
+**Secrets are redacted by path** — `authorization` and `cookie` headers, `password`,
+`passwordHash`, `accessToken` — and the request serializer keeps only id, method and
+URL, so headers are never dumped wholesale. Verified by grepping a live log for the
+seeded password, a bcrypt hash and a JWT prefix: zero hits.
+
+Other details: the level follows the status (`5xx` → error, `4xx` → warn, else info);
+`/health`, `/health/live` and `/docs` are excluded as probe noise; `LOG_LEVEL` sets the
+level and defaults to `silent` under `NODE_ENV=test`, which is why the suite is quiet.
 
 ## Design notes
 
@@ -278,6 +308,9 @@ prisma/
   plugin infers schemas at build time, which would make the spec differ between
   `nest build` and the ts-jest test run. Response DTOs under `dto/` exist for
   documentation and mirror the runtime views.
+- **Logging goes through Nest's own logger.** `app.useLogger(app.get(Logger))` with
+  `bufferLogs`, so framework startup lines are structured too rather than sitting in a
+  different format from everything else.
 - **`@nestjs/config` and `@nestjs/jwt` pinned to the v4/v11 lines** — their v12
   releases are ESM-only and this project compiles to CommonJS.
 

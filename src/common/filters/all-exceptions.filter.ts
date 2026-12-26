@@ -4,10 +4,10 @@ import {
   ExceptionFilter,
   HttpException,
   HttpStatus,
-  Logger,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { Request, Response } from 'express';
+import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
 
 export interface ErrorResponseBody {
   statusCode: number;
@@ -27,7 +27,12 @@ export interface ErrorResponseBody {
  */
 @Catch()
 export class AllExceptionsFilter implements ExceptionFilter {
-  private readonly logger = new Logger(AllExceptionsFilter.name);
+  constructor(
+    // PinoLogger carries the current request's id, so an error line can be
+    // tied back to the request log that produced it.
+    @InjectPinoLogger(AllExceptionsFilter.name)
+    private readonly logger: PinoLogger,
+  ) {}
 
   catch(exception: unknown, host: ArgumentsHost): void {
     const http = host.switchToHttp();
@@ -38,8 +43,12 @@ export class AllExceptionsFilter implements ExceptionFilter {
 
     if (status >= 500) {
       this.logger.error(
-        `${request.method} ${request.url} failed`,
-        exception instanceof Error ? exception.stack : String(exception),
+        {
+          err: exception instanceof Error ? exception : String(exception),
+          method: request.method,
+          path: request.url,
+        },
+        'Unhandled exception',
       );
     }
 
@@ -120,8 +129,8 @@ export class AllExceptionsFilter implements ExceptionFilter {
       default:
         // Anything else is a bug or an outage, not something the caller can fix.
         this.logger.error(
-          `Unhandled Prisma error ${exception.code}`,
-          exception.stack,
+          { err: exception, prismaCode: exception.code },
+          'Unhandled Prisma error',
         );
 
         return {

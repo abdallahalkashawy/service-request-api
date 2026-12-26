@@ -3,11 +3,22 @@ import {
   IsEnum,
   IsInt,
   IsNotEmpty,
+  IsOptional,
   IsString,
   Matches,
   MinLength,
   validateSync,
 } from 'class-validator';
+
+export enum LogLevel {
+  Silent = 'silent',
+  Fatal = 'fatal',
+  Error = 'error',
+  Warn = 'warn',
+  Info = 'info',
+  Debug = 'debug',
+  Trace = 'trace',
+}
 
 export enum NodeEnv {
   Development = 'development',
@@ -41,6 +52,12 @@ export class EnvironmentVariables {
     message: 'JWT_EXPIRES_IN must look like 30s, 15m, 1h or 7d',
   })
   JWT_EXPIRES_IN: string = '1h';
+
+  @IsOptional()
+  @IsEnum(LogLevel, {
+    message: `LOG_LEVEL must be one of: ${Object.values(LogLevel).join(', ')}`,
+  })
+  LOG_LEVEL?: LogLevel;
 }
 
 export function validateEnv(config: Record<string, unknown>) {
