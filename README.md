@@ -64,7 +64,9 @@ Every account uses the password in `SEED_PASSWORD` (`Passw0rd!` by default).
 | `GET` | `/health` · `/health/live` | public | Readiness · liveness |
 | `GET` | `/docs` · `/docs-json` | public | Swagger UI · raw OpenAPI 3 spec |
 
-`GET /requests` accepts `?status=PENDING|ACCEPTED|COMPLETED|CANCELLED`, `?limit=` (1–100,
+`GET /requests` shows a customer their own requests; a provider sees their own plus the
+pending queue, and **only while they are available** — the queue carries customers'
+pickup and destination coordinates. It accepts `?status=PENDING|ACCEPTED|COMPLETED|CANCELLED`, `?limit=` (1–100,
 default 50) and `?offset=`. Unknown query parameters are rejected.
 
 **Who sees what.** A customer sees only their own requests. A provider sees requests
@@ -145,9 +147,31 @@ curl -s -X POST localhost:3000/requests/aaaaaaaa-0000-0000-0000-000000000001/acc
 
 The brief's hard requirement. The application's pre-checks exist only to produce useful
 messages — they all run before the write and could be stale by the time it lands.
-Correctness rests on three things inside PostgreSQL.
+Correctness rests on four things inside PostgreSQL.
 
-**1. A conditional UPDATE — a request is claimed exactly once.**
+**1. A row lock on the provider — availability and assignment stay in step.**
+
+```sql
+SELECT is_available FROM providers WHERE user_id = $1::uuid FOR UPDATE;
+```
+
+`POST /requests/:id/accept` and `PATCH /providers/me/availability` both take this lock,
+on the same row, before touching `service_requests`. Without it the two were invisible
+to each other: fired together they *both* returned `200`, and the result was an
+unavailable provider holding an `ACCEPTED` request — 120 times out of 120 attempts.
+
+That is write skew across two tables, and neither of the guards below can see it: an
+index covers one table, a CHECK covers one row. Only a lock, or SERIALIZABLE isolation,
+closes it. A row lock was the choice here because SERIALIZABLE would need a retry
+wrapper on `40001` around every write path and charge all of them for a problem
+confined to one row. Both paths take the provider row *first* and `service_requests`
+second, so the lock order is consistent and they cannot deadlock.
+
+It also serialises one provider accepting two different requests at once: the second
+transaction waits, then sees the first's row and returns a clean `409` instead of
+depending on the index violation below.
+
+**2. A conditional UPDATE — a request is claimed exactly once.**
 
 ```sql
 UPDATE service_requests
@@ -161,7 +185,7 @@ is no read-then-write gap to lose, and no explicit `SELECT … FOR UPDATE` to ge
 Retrying the same accept is harmless for the same reason: the row is no longer
 `PENDING`, so nothing happens and the caller gets `409`.
 
-**2. A partial unique index — a provider holds at most one active request.**
+**3. A partial unique index — a provider holds at most one active request.**
 
 ```sql
 CREATE UNIQUE INDEX "one_active_request_per_provider"
@@ -175,7 +199,7 @@ count check, the index rejects the write; the service catches the unique violati
 (SQLSTATE `23505`) and answers `409`. Completing a request takes the row out of the
 index and frees the provider.
 
-**3. A CHECK constraint — status and assignment can never disagree.**
+**4. A CHECK constraint — status and assignment can never disagree.**
 
 `PENDING` implies no provider, `ACCEPTED`/`COMPLETED` imply one. A bug anywhere else in
 the codebase cannot write a contradictory row.
@@ -191,19 +215,32 @@ npm run db:test:up && npm run db:test:init && npm run test:e2e
 ```
 
 - `npm test` — 4 unit tests (environment validation). No database needed.
-- `npm run test:e2e` — **54 HTTP tests** that boot the real application — guards,
+- `npm run test:e2e` — **68 HTTP tests** that boot the real application — guards,
   validation pipe and error filter included — against a real PostgreSQL. They truncate
   the tables between tests, so point `DATABASE_URL` at a throwaway database.
   `npm run db:test:up` starts one on port 5433 (`tmpfs`, wiped on restart), copy
   `.env.test.example` to `.env.test`, and `npm run db:test:init` applies the schema
   to it.
 
-**Two safeguards worth knowing about.** `test/setup-env.ts` loads `.env.test` before
-anything imports Prisma, and `resetDatabase()` refuses to truncate a database whose
-name does not contain `test`. Both exist because of a real bug: `@prisma/client`
-loads `.env` on import, `@nestjs/config` will not overwrite a variable that is
-already set, so `.env.test` was silently ignored and the suite truncated the
-*development* database. The override fixes the cause; the guard is the seatbelt.
+**Safeguards worth knowing about.** These exist because of a real bug:
+`@prisma/client` loads `.env` on import, `@nestjs/config` will not overwrite a
+variable that is already set, so `.env.test` was silently ignored and the suite
+truncated the *development* database.
+
+- `test/setup-env.ts` loads `.env.test` before anything imports Prisma. Precedence is
+  deliberate: a variable set in the environment wins, *unless* it merely echoes `.env`,
+  so a CI-provided `DATABASE_URL` still takes effect.
+- `assertTestDatabase()` refuses to wipe anything unless `NODE_ENV` is `test`, the
+  database name contains `test`, the URL is not the one in `.env`, and the host is
+  local (`ALLOW_REMOTE_TEST_DB=true` opts out). It runs in Jest's `globalSetup`, so a
+  misconfigured run stops before touching a single row, and again on every reset.
+  Its own branches are tested in `test-database-guard.e2e-spec.ts`, including that the
+  password never appears in the message it throws.
+- `prisma/seed.ts` refuses to run unless `NODE_ENV` is `development` or `test`, and
+  refuses a non-local host without `ALLOW_REMOTE_SEED=true`. The seeded accounts share
+  one password that is printed in this README, so they have no business anywhere else.
+  The refusal has no override for production on purpose: a flag is something a deploy
+  script can set by accident.
 
 The five cases the brief asks for, and where they live:
 
@@ -214,6 +251,16 @@ The five cases the brief asks for, and where they live:
 | No two active requests per provider | → "stops a provider holding two active requests at once" |
 | No unauthorized access | → "shows a customer only their own requests", "never shows another provider an assignment that is not theirs", "is allowed only for the assigned provider" / "…the requesting customer"; plus `auth.e2e-spec.ts` |
 | Invalid transitions rejected | → "rejects completing a pending request", "rejects cancelling an accepted request", "refuses to accept a cancelled request", "rejects completing/cancelling twice" |
+
+`concurrency.e2e-spec.ts` covers the invariant that spans two tables:
+
+| Case | Test |
+|---|---|
+| Availability change racing an accept | "never leaves an unavailable provider holding an active request" — 10 rounds, each firing both requests from one tick, asserting the two outcomes agree with each other |
+| One provider, two requests, at once | "ends with exactly one assignment, not two" |
+
+The first of those fails on every run against the code as it was before the provider
+row lock, which is the point of it.
 
 Plus `errors.e2e-spec.ts` for the error envelope and that no internals leak, and
 `swagger.e2e-spec.ts`, which builds the OpenAPI document and checks every endpoint and
@@ -308,6 +355,15 @@ level and defaults to `silent` under `NODE_ENV=test`, which is why the suite is 
   plugin infers schemas at build time, which would make the spec differ between
   `nest build` and the ts-jest test run. Response DTOs under `dto/` exist for
   documentation and mirror the runtime views.
+- **A row lock, not SERIALIZABLE.** The availability/assignment invariant spans two
+  tables, so no constraint can hold it. `SELECT … FOR UPDATE` on the provider row in
+  both paths is precise and costs one statement; SERIALIZABLE would need a retry
+  wrapper on `40001` around every write path. Lock order is provider row first,
+  `service_requests` second, in both paths, so they cannot deadlock.
+- **An unavailable provider cannot read the queue.** Pending requests carry customers'
+  pickup and destination coordinates, so `GET /requests` returns only a provider's own
+  requests while they are unavailable. That is a read, so a stale flag only changes one
+  listing; `accept()` is where availability is enforced for real, under the lock.
 - **Logging goes through Nest's own logger.** `app.useLogger(app.get(Logger))` with
   `bufferLogs`, so framework startup lines are structured too rather than sitting in a
   different format from everything else.
@@ -318,8 +374,6 @@ level and defaults to `silent` under `NODE_ENV=test`, which is why the suite is 
 
 - Registration and password recovery are out of scope, as the brief allows.
 - No refresh tokens or revocation: a JWT is valid until it expires.
-- A provider sees the pending queue whether or not they are available; availability is
-  enforced when accepting, not when browsing.
 - No `GET /requests/:id`; a single request is read through the list endpoint.
 - Response DTOs are documentation-only mirrors of the view types, so a change to a
   view needs the matching DTO updated; `swagger.e2e-spec.ts` catches a missing
@@ -333,11 +387,17 @@ level and defaults to `silent` under `NODE_ENV=test`, which is why the suite is 
 ## Verification
 
 Everything has been run against **PostgreSQL 16.16** in Docker: migrations applied, 4
-unit tests, 54 e2e tests, the full endpoint matrix by hand with `curl`, and
+unit tests, 68 e2e tests, the full endpoint matrix by hand with `curl`, and
 `/docs-json` read back to check the generated spec.
 
-The race was then exercised for real against the running API — ten providers, one
-pending request, ten concurrent `POST /requests/:id/accept` calls:
+**The cross-table race, found in review.** An accept and a "go unavailable", fired
+together, both returned `200` and left an unavailable provider holding an `ACCEPTED`
+request — reproduced **120 times out of 120** before the fix, and **0 of 120** after
+it, using the same script. It is not a narrow timing window: without the lock the two
+operations simply never saw each other.
+
+The request-level race was exercised for real against the running API — ten providers,
+one pending request, ten concurrent `POST /requests/:id/accept` calls:
 
 ```
   200  racer5@example.com    21ms  ACCEPTED

@@ -156,6 +156,74 @@ describe('Service requests (e2e)', () => {
       expect(rows.find((row) => row.id === mine)?.status).toBe('ACCEPTED');
     });
 
+    it('hides the pending queue from an unavailable provider', async () => {
+      // The queue carries customers' pickup and destination coordinates, so a
+      // provider who is not open for work must not be able to read it.
+      await createRequest(customerToken);
+      await createRequest(otherCustomerToken);
+
+      const response = await request(app.getHttpServer())
+        .get('/requests')
+        .set('Authorization', bearer(unavailableProviderToken))
+        .expect(200);
+
+      expect(response.body).toEqual([]);
+    });
+
+    it('hides it from a provider who has just gone unavailable', async () => {
+      await createRequest(customerToken);
+
+      await request(app.getHttpServer())
+        .get('/requests')
+        .set('Authorization', bearer(providerToken))
+        .expect(200)
+        .expect((response) => expect(response.body).toHaveLength(1));
+
+      await request(app.getHttpServer())
+        .patch('/providers/me/availability')
+        .set('Authorization', bearer(providerToken))
+        .send({ isAvailable: false })
+        .expect(200);
+
+      const response = await request(app.getHttpServer())
+        .get('/requests')
+        .set('Authorization', bearer(providerToken))
+        .expect(200);
+
+      expect(response.body).toEqual([]);
+    });
+
+    it('still shows an unavailable provider their own finished work', async () => {
+      const mine = await createRequest(customerToken);
+
+      await request(app.getHttpServer())
+        .post(`/requests/${mine}/accept`)
+        .set('Authorization', bearer(providerToken))
+        .expect(200);
+      await request(app.getHttpServer())
+        .post(`/requests/${mine}/complete`)
+        .set('Authorization', bearer(providerToken))
+        .expect(200);
+      await request(app.getHttpServer())
+        .patch('/providers/me/availability')
+        .set('Authorization', bearer(providerToken))
+        .send({ isAvailable: false })
+        .expect(200);
+
+      // Someone else's request is pending in the queue; it must stay hidden.
+      await createRequest(otherCustomerToken);
+
+      const response = await request(app.getHttpServer())
+        .get('/requests')
+        .set('Authorization', bearer(providerToken))
+        .expect(200);
+
+      const rows = response.body as { id: string; status: string }[];
+      expect(rows).toHaveLength(1);
+      expect(rows[0].id).toBe(mine);
+      expect(rows[0].status).toBe('COMPLETED');
+    });
+
     it('never shows another provider an assignment that is not theirs', async () => {
       const id = await createRequest(customerToken);
 

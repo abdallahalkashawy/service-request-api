@@ -46,7 +46,40 @@ const PENDING_REQUESTS = [
   },
 ];
 
+/**
+ * These accounts share one password that is printed in the README, so the
+ * seed must never touch anything but a development or test database. The
+ * refusal is unconditional: an override flag would only be something a
+ * deploy script could set by accident.
+ */
+function assertSeedableEnvironment(): void {
+  const nodeEnv = process.env.NODE_ENV ?? 'development';
+
+  if (nodeEnv !== 'development' && nodeEnv !== 'test') {
+    throw new Error(
+      `Refusing to seed with NODE_ENV=${nodeEnv}. The seed writes accounts ` +
+        'whose password is published in the README; it is for development ' +
+        'and test databases only.',
+    );
+  }
+
+  const url = process.env.DATABASE_URL ?? '';
+  const host = url.replace(/^.*@/, '').replace(/[:/].*$/, '');
+  const isLocal = ['localhost', '127.0.0.1', '::1', 'db', 'db-test'].includes(
+    host,
+  );
+
+  if (host && !isLocal && process.env.ALLOW_REMOTE_SEED !== 'true') {
+    throw new Error(
+      `Refusing to seed the database at "${host}": it is not local. Set ` +
+        'ALLOW_REMOTE_SEED=true if this really is a disposable remote ' +
+        'development database.',
+    );
+  }
+}
+
 async function main(): Promise<void> {
+  assertSeedableEnvironment();
   const password = process.env.SEED_PASSWORD ?? 'Passw0rd!';
   const passwordHash = await bcrypt.hash(password, 10);
 

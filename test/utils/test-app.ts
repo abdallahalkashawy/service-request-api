@@ -1,3 +1,6 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import * as dotenv from 'dotenv';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { Role } from '@prisma/client';
@@ -50,19 +53,59 @@ export async function createTestApp(
  * made the suite run against the development database and truncate it. The
  * env override in `test/setup-env.ts` fixes the cause; this is the seatbelt.
  */
-function assertTestDatabase(): string {
+export function assertTestDatabase(): string {
   const url = process.env.DATABASE_URL ?? '';
   const database = url.split('/').pop()?.split('?')[0] ?? '';
-
-  if (!/test/i.test(database)) {
+  const refuse = (why: string): never => {
     throw new Error(
-      `Refusing to truncate "${database}": the e2e suite only runs against a ` +
-        'database whose name contains "test". Copy .env.test.example to ' +
-        '.env.test (or set DATABASE_URL) and run `npm run db:test:init`.',
+      `Refusing to wipe the database at "${url.replace(/:[^:@/]*@/, ':***@')}": ` +
+        `${why} Copy .env.test.example to .env.test and run ` +
+        '`npm run db:test:init`.',
+    );
+  };
+
+  // 1. The suite must know it is the suite.
+  if (process.env.NODE_ENV !== 'test') {
+    refuse(`NODE_ENV is "${process.env.NODE_ENV ?? 'unset'}", not "test".`);
+  }
+
+  // 2. The database has to be named like a test database.
+  if (!/test/i.test(database)) {
+    refuse(`the database name "${database}" does not contain "test".`);
+  }
+
+  // 3. It must not be the development database. This is the check that would
+  //    have caught the bug that started all this: @prisma/client loads .env on
+  //    import, so DATABASE_URL silently pointed at development.
+  const devUrl = readDevDatabaseUrl();
+  if (devUrl && devUrl === url) {
+    refuse('it is the DATABASE_URL from .env, the development database.');
+  }
+
+  // 4. Remote hosts need saying so out loud.
+  const host = url.replace(/^.*@/, '').replace(/[:/].*$/, '');
+  const isLocal = ['localhost', '127.0.0.1', '::1', 'db-test', 'db'].includes(
+    host,
+  );
+  if (host && !isLocal && process.env.ALLOW_REMOTE_TEST_DB !== 'true') {
+    refuse(
+      `the host "${host}" is not local. Set ALLOW_REMOTE_TEST_DB=true if ` +
+        'this really is a disposable database.',
     );
   }
 
   return database;
+}
+
+/** The DATABASE_URL in .env, if there is one, read without touching env. */
+function readDevDatabaseUrl(): string | undefined {
+  const devEnvPath = resolve(process.cwd(), '.env');
+
+  if (!existsSync(devEnvPath)) {
+    return undefined;
+  }
+
+  return dotenv.parse(readFileSync(devEnvPath)).DATABASE_URL;
 }
 
 /** Empties every table. Order respects the foreign keys. */
